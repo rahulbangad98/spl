@@ -1,0 +1,83 @@
+/* ============================================================================
+ * 02_upsert_tail.spl
+ * ----------------------------------------------------------------------------
+ * The merge + upsert tail. Append this to the output of
+ * 01_extract_pairs_incremental.spl (or any pipeline that produces rows with
+ * fields: ciam_guid, akamai_uuid, first_login_time, last_success,
+ * ip_at_success, ua_at_success, partial_username, http_status, waf_action).
+ *
+ * What it does:
+ *   1. Look up each ciam_guid in the existing KV store.
+ *   2. Merge: first_seen = min, last_seen = max, the "latest wins" fields
+ *      take values from whichever side has the newer last_seen.
+ *   3. Set _key = ciam_guid so `outputlookup append=true` performs an
+ *      in-place upsert: existing rows are updated, new rows are inserted,
+ *      and rows NOT in the incoming batch are left completely alone.
+ *
+ * This is what satisfies the ticket's "append + update every run, never wipe"
+ * requirement.
+ * ============================================================================ */
+
+| lookup ciam_uuid_map_writer ciam_guid
+    OUTPUT akamai_uuid       as existing_akamai_uuid
+           first_seen        as existing_first_seen
+           last_seen         as existing_last_seen
+           ip_at_last_seen   as existing_ip
+           ua_at_last_seen   as existing_ua
+           partial_username  as existing_partial_username
+           http_status       as existing_http_status
+           waf_action        as existing_waf_action
+
+| eval new_first_seen = first_login_time,
+       new_last_seen  = last_success
+
+| eval merged_first_seen = case(isnull(existing_first_seen), new_first_seen,
+                                isnull(new_first_seen),      existing_first_seen,
+                                existing_first_seen < new_first_seen, existing_first_seen,
+                                true(),                      new_first_seen)
+
+| eval merged_last_seen  = case(isnull(existing_last_seen), new_last_seen,
+                                isnull(new_last_seen),      existing_last_seen,
+                                existing_last_seen > new_last_seen, existing_last_seen,
+                                true(),                     new_last_seen)
+
+| eval new_is_newer = case(isnull(existing_last_seen), 1,
+                           isnull(new_last_seen),      0,
+                           new_last_seen >= existing_last_seen, 1,
+                           true(),                     0)
+
+| eval merged_akamai_uuid      = if(new_is_newer=1,
+                                    coalesce(akamai_uuid, existing_akamai_uuid),
+                                    coalesce(existing_akamai_uuid, akamai_uuid))
+| eval merged_ip               = if(new_is_newer=1,
+                                    coalesce(ip_at_success, existing_ip),
+                                    coalesce(existing_ip, ip_at_success))
+| eval merged_ua               = if(new_is_newer=1,
+                                    coalesce(ua_at_success, existing_ua),
+                                    coalesce(existing_ua, ua_at_success))
+| eval merged_http_status      = if(new_is_newer=1,
+                                    coalesce(http_status, existing_http_status),
+                                    coalesce(existing_http_status, http_status))
+| eval merged_waf_action       = if(new_is_newer=1,
+                                    coalesce(waf_action, existing_waf_action),
+                                    coalesce(existing_waf_action, waf_action))
+| eval merged_partial_username = coalesce(partial_username, existing_partial_username)
+
+| eval _key             = ciam_guid,
+       first_seen       = merged_first_seen,
+       last_seen        = merged_last_seen,
+       akamai_uuid      = merged_akamai_uuid,
+       ip_at_last_seen  = merged_ip,
+       ua_at_last_seen  = merged_ua,
+       partial_username = merged_partial_username,
+       http_status      = merged_http_status,
+       waf_action       = merged_waf_action,
+       source           = "incremental",
+       updated_at       = now(),
+       row_action       = if(isnull(existing_first_seen), "insert", "update")
+
+| fields _key ciam_guid akamai_uuid first_seen last_seen
+         ip_at_last_seen ua_at_last_seen partial_username
+         http_status waf_action source updated_at row_action
+
+| outputlookup append=true ciam_uuid_map_writer

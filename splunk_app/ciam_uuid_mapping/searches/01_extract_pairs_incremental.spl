@@ -1,0 +1,104 @@
+/* ============================================================================
+ * 01_extract_pairs_incremental.spl
+ * ----------------------------------------------------------------------------
+ * Standalone, macro-free version of the extraction body used by
+ * `ciam_uuid_map_incremental_update`.
+ *
+ * USE THIS to:
+ *   - Validate output before installing the app
+ *   - Debug a specific 15-minute window
+ *   - Sanity-check that (ciam_guid, akamai_uuid) pairs match what the
+ *     existing CSV-based job emits for the same time range
+ *
+ * Replace the EARLIEST/LATEST tokens at the top before running. Suggested
+ * starting window: -20m@m / -0m@m (matches the scheduled job).
+ *
+ * This script DOES NOT write to the KV store. To write, append the upsert
+ * tail in 03_upsert_tail.spl.
+ * ============================================================================ */
+
+/* ----- 1. WAF / Akamai login successes --------------------------------- */
+(index="sec_prod_akamai" "httpMessage.host"="secure.ally.com"
+    ("httpMessage.path"="/acs/customers/authenticate/api/v2/auth/login"
+     OR "httpMessage.path"="/acs/customers/authenticate/api/v2/auth/bind")
+    AND ("attackData.clientIP"=* OR src=* OR rf_ip=*)
+    AND "userRiskData.uuid"=*
+    AND "attackData.rules{}.action" IN ("allow","alert","monitor")
+    AND NOT "attackData.rules{}.action" IN ("tarpit")
+    AND "httpMessage.status"=200)
+    earliest=-20m@m latest=-0m@m
+| eval event_time=_time
+| eval waf_ip_raw=coalesce('attackData.clientIP', src, rf_ip)
+| eval waf_ip=mvindex(split(waf_ip_raw, ","), 0)
+| eval waf_ip=trim(waf_ip)
+| eval uuid=if(isnull('userRiskData.uuid'), null(), 'userRiskData.uuid')
+| eval waf_action='attackData.rules{}.action'
+| eval http_status=tonumber('httpMessage.status')
+| eval waf_req_header=('httpMessage.requestHeaders')
+| rex field=waf_req_header "User-Agent:\s*(?<user_agent>[^\r\n]+)"
+| eval waf_ua=user_agent
+| rex field=waf_ua "Model/(?<waf_device_model>[^)]*)"
+| rex field=waf_req_header "Ally-CIAM-Token=(?<waf_token>[^;]*)"
+| rex field=waf_req_header "pr_session=(?<waf_pr_session>[^;\s]*)"
+| rex field=waf_req_header "TLTSID=(?<waf_TLTSID_value>[^;]*)"
+| eval login_ok = if(waf_action IN ("allow","alert","monitor")
+                     AND waf_action != "tarpit"
+                     AND http_status==200, 1, 0)
+| where isnotnull(waf_pr_session)
+
+/* ----- 2. CIAM / Transmit login successes (appended) ------------------- */
+| append [
+    search index="sec_prod_ciam" sourcetype="ciam:transmit"
+        "context.ally_access_token"=*
+        AND "context.pr_session"=*
+        AND "context.tltsid"=*
+        AND "context.transmit_application"=*
+        AND "context.acmGuid"=*
+        AND "ciam_transmit.event_data.status"=200
+        earliest=-20m@m latest=-0m@m
+    | eval event_time=_time
+    | eval ciam_login=('ciam_transmit.event_data.status')
+    | eval ciam_login_ok=if(ciam_login==200, 1, 0)
+    | eval partial_username=('context.partial_username')
+    | eval ciam_ua=coalesce('ciam_transmit.event_data.riskID_Obj.risk_signals.device.true_useragent',
+                            'context.user_agent')
+    | eval ciam_token=('context.ally_access_token')
+    | eval ciam_pr_session=('context.pr_session')
+    | eval ciam_tltsid=('context.tltsid')
+    | eval guid=('context.acmGuid')
+    | eval ciam_ip_raw=coalesce('context.ip_address',
+                                'ciam_transmit.event_data.riskID_Obj.context.ip')
+    | eval ciam_ip=mvindex(split(ciam_ip_raw, ","), 0)
+    | eval ciam_ip=trim(ciam_ip)
+]
+
+/* ----- 3. Correlate by 2-second bin + shared session/ip/tltsid/token/ua  */
+| eval ip_from_both    = coalesce(ciam_ip, waf_ip)
+| eval pr_session_both = coalesce(ciam_pr_session, waf_pr_session)
+| eval tltsid_both     = coalesce(ciam_tltsid, waf_TLTSID_value)
+| eval same_token      = coalesce(ciam_token, waf_token)
+| eval same_ua         = coalesce(ciam_ua, waf_ua)
+| bin _time span=2s
+| eval last_success = if(login_ok=1, event_time, null())
+| stats values(uuid)             as uuid
+        values(guid)             as guid
+        values(last_success)     as last_success
+        values(waf_action)       as waf_action
+        values(http_status)      as http_status
+        values(partial_username) as partial_username
+    by _time pr_session_both ip_from_both tltsid_both same_token same_ua
+| eval uuid = mvindex(uuid, 0)
+| eval guid = mvindex(guid, 0)
+| where isnotnull(uuid) AND isnotnull(guid)
+
+/* ----- 4. Reduce to one row per (akamai) uuid ------------------------- */
+| stats min(_time)            as first_login_time
+        max(last_success)     as last_success
+        latest(ip_from_both)  as ip_at_success
+        values(partial_username) as partial_username
+        latest(same_ua)       as ua_at_success
+        latest(guid)          as guid
+        values(http_status)   as http_status
+        values(waf_action)    as waf_action
+    by uuid
+| rename guid as ciam_guid, uuid as akamai_uuid
