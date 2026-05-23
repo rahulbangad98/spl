@@ -1,0 +1,44 @@
+#
+# Role-based access controls for the CIAM <-> Akamai UUID mapping app.
+#
+# Read access  -> all authenticated users (so any search can use the lookup)
+# Write access -> admin + sc_admin only (collection writes / saved search edits)
+#
+# Override per-org as needed (e.g. swap admin -> a custom "ciam_mapping_writer" role).
+#
+
+[]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = system
+
+# KV store collection: read for everyone, write only for trusted roles.
+[collections/ciam_uuid_map]
+access = read : [ * ], write : [ admin, sc_admin, ciam_mapping_writer ]
+export = system
+
+# Lookup definitions: read everywhere, edit only by admins.
+[transforms/ciam_to_uuid_lookup]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = system
+
+[transforms/uuid_to_ciam_lookup]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = system
+
+# Saved searches that maintain the KV store -- only writers can edit/disable.
+[savedsearches/ciam_uuid_map_incremental_update]
+access = read : [ * ], write : [ admin, sc_admin, ciam_mapping_writer ]
+export = system
+
+[savedsearches/ciam_uuid_map_backfill]
+access = read : [ admin, sc_admin, ciam_mapping_writer ], write : [ admin, sc_admin ]
+export = system
+
+[savedsearches/ciam_uuid_map_health_monitor]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = system
+
+# Macros are read-only for users.
+[macros]
+access = read : [ * ], write : [ admin, sc_admin ]
+export = system

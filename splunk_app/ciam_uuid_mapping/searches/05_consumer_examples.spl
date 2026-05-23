@@ -1,0 +1,61 @@
+/* ============================================================================
+ * 05_consumer_examples.spl
+ * ----------------------------------------------------------------------------
+ * Example searches for downstream consumers of the lookup. These illustrate
+ * the patterns to use INSTEAD OF the expensive cross-index joins the team
+ * is doing today.
+ * ============================================================================ */
+
+
+/* --- Example 1: enrich CIAM events with the Akamai UUID ---------------- */
+index=sec_prod_ciam sourcetype="ciam:transmit" earliest=-15m latest=now
+| eval ciam_guid='context.acmGuid'
+| lookup ciam_to_uuid_lookup ciam_guid
+    OUTPUT akamai_uuid last_seen ip_at_last_seen
+| where isnotnull(akamai_uuid)
+| stats count by ciam_guid akamai_uuid
+
+
+/* --- Example 2: enrich Akamai events with the CIAM GUID (reverse) ------ */
+index=sec_prod_akamai "userRiskData.uuid"=* earliest=-15m latest=now
+| eval akamai_uuid='userRiskData.uuid'
+| lookup uuid_to_ciam_lookup akamai_uuid
+    OUTPUT ciam_guid partial_username last_seen
+| where isnotnull(ciam_guid)
+| stats count by akamai_uuid ciam_guid partial_username
+
+
+/* --- Example 3: full mapping table dump (use sparingly at 7M+ rows) ---- */
+| inputlookup ciam_to_uuid_lookup
+| stats count
+
+
+/* --- Example 4: only mappings refreshed in the last hour --------------- */
+| inputlookup ciam_to_uuid_lookup where updated_at > relative_time(now(), "-1h")
+| eval updated_at_human = strftime(updated_at, "%Y-%m-%d %H:%M:%S")
+| table ciam_guid akamai_uuid updated_at_human source last_seen
+
+
+/* --- Example 5: stale mappings (no login success in last 30 days) ------ */
+| inputlookup ciam_to_uuid_lookup where last_seen < relative_time(now(), "-30d")
+| eval last_seen_human = strftime(last_seen, "%Y-%m-%d %H:%M:%S")
+| stats count, latest(last_seen_human) as most_recent_seen by source
+
+
+/* --- Example 6: scheduled correlation search using the lookup ---------- */
+/*  Replaces a pattern like:                                              */
+/*    index=sec_prod_akamai ... | join type=left ... [search index=...]   */
+/*  ...which is exactly what the ticket calls "too slow / costly".        */
+index=sec_prod_akamai "httpMessage.path"="/acs/customers/authenticate/*"
+    earliest=-1h latest=now
+| eval akamai_uuid='userRiskData.uuid'
+| lookup uuid_to_ciam_lookup akamai_uuid OUTPUT ciam_guid partial_username
+| stats count by akamai_uuid ciam_guid partial_username
+
+
+/* --- Example 7: cardinality / data quality check ----------------------- */
+| inputlookup ciam_to_uuid_lookup
+| stats dc(ciam_guid) as distinct_guids,
+        dc(akamai_uuid) as distinct_uuids,
+        count as total_rows
+| eval guids_per_uuid = round(distinct_guids / distinct_uuids, 4)

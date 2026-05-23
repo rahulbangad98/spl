@@ -1,0 +1,27 @@
+/* ============================================================================
+ * 04_health_monitor.spl
+ * ----------------------------------------------------------------------------
+ * Macro-free version of the ciam_uuid_map_health_monitor saved search.
+ *
+ * Run interactively to see the current state of the maintenance pipeline.
+ * Schedule (already configured in savedsearches.conf) emails on alert_fired=1.
+ * ============================================================================ */
+
+| inputlookup ciam_uuid_map_runlog_lookup
+| where search_name="ciam_uuid_map_incremental_update"
+| sort - run_at
+| head 7
+| eventstats avg(rows_upserted) as baseline_rows_upserted
+             max(run_at)         as latest_run_at
+| where run_at = latest_run_at
+| eval minutes_since_last_run = round((now() - run_at) / 60, 1),
+       check_stale            = if(minutes_since_last_run > 60, 1, 0),
+       check_failed           = if(status != "success", 1, 0),
+       check_volume_drop      = if(rows_upserted < 1 AND baseline_rows_upserted > 10, 1, 0),
+       check_volume_spike     = if(baseline_rows_upserted > 0
+                                   AND rows_upserted > baseline_rows_upserted * 10, 1, 0),
+       alert_fired            = if(check_stale + check_failed
+                                   + check_volume_drop + check_volume_spike > 0, 1, 0)
+| table run_at minutes_since_last_run status rows_upserted baseline_rows_upserted
+        check_stale check_failed check_volume_drop check_volume_spike
+        alert_fired error_message
